@@ -9,6 +9,7 @@ from folioimpose.job import Job
 from folioimpose.manuscript import Page
 from folioimpose.output import export_job, preflight
 from folioimpose.proofs import fingerprint
+from folioimpose.reading import BLANK, ReadingSession, folded_leaves, verify_reading
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 
@@ -21,11 +22,26 @@ def sheet_pages(sheet, side):
     return tuple(p.slot.number if p.slot.page else None for p in getattr(sheet, side))
 
 
+def expected_reading(signature):
+    return [leaf.page if leaf.page is not None else BLANK for leaf in folded_leaves(signature)]
+
+
+def read_folded(job, number, reader=None):
+    signature = job.layout[number - 1]
+    session = ReadingSession(signature, reader or f"Reader {number}")
+    for value in expected_reading(signature):
+        failure = session.record_observation(value)
+        assert failure is None
+    return job.commit_reading(session)
+
+
 class PressWorkflow(unittest.TestCase):
     def setUp(self):
         self.job = Job.read(SAMPLES / "field-notes.json")
 
     def sign_all(self):
+        read_folded(self.job, 1)
+        read_folded(self.job, 2)
         return [self.job.sign(n, f"Proofreader {n}") for n in (1, 2)]
 
     def test_booklet_side_assignments_and_tail_padding(self):

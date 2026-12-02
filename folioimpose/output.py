@@ -20,8 +20,26 @@ class Finding:
 def preflight(job):
     issues = []
     for signature in job.layout:
-        if job.approval_for(signature) is None:
-            issues.append(Finding(signature.number, "Current layout needs a signed proof"))
+        approval = job.approval_for(signature)
+        if approval is None:
+            reading = job.latest_reading(signature)
+            if reading is None:
+                message = "Current layout needs a leaf-by-leaf folded proof reading and a signed proof"
+            elif not reading.complete:
+                break_ = reading.break_
+                message = (
+                    f"Folded reading stops at leaf {break_.leaf}: {break_.detail}; re-check from that leaf and sign again"
+                    if break_ is not None
+                    else "Folded proof reading is not complete; finish it and sign again"
+                )
+            else:
+                message = "Folded reading is complete but the current layout still needs a signed proof"
+            issues.append(Finding(signature.number, message))
+        elif approval.reading is None:
+            issues.append(Finding(
+                signature.number,
+                "Signed proof predates folded-sheet readings; re-read the hand-folded proof and sign again",
+            ))
         for sheet in signature.sheets:
             for side in ("front", "back"):
                 for placement in getattr(sheet, side):
@@ -90,6 +108,7 @@ def manifest(job):
             "number": signature.number, "first_logical_page": signature.first,
             "stock": asdict(signature.stock),
             "layout_sha256": fingerprint(signature), "signed_by": approval.signer,
+            "folded_reading": approval.reading.record() if approval.reading is not None else None,
             "sheets": [
                 {
                     "number": sheet.number,

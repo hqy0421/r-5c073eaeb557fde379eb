@@ -10,12 +10,16 @@ from .imposition import Stock, trim_fits
 from .job import Job
 from .manuscript import Page
 from .output import export_job, preflight
+from .proofs import fingerprint
+from .reading import BLANK, folded_leaves
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 INK = "#23352d"
 PAPER = "#fffdf7"
 WASH = "#e6eee7"
 BAND = "#355c4d"
+FAULT = "#9e3f22"
+OK = "#2f6b46"
 
 
 class Workbench:
@@ -39,7 +43,8 @@ class Workbench:
         commands.pack(fill="x")
         for title, command in (
             ("Open project", self.open_project), ("Save as", self.save),
-            ("Paper & fold", self.configure), ("Sign signature", self.sign),
+            ("Paper & fold", self.configure), ("Read folded proof", self.read_folded),
+            ("Sign signature", self.sign), ("Reading log", self.show_readings),
             ("Proof history", self.show_history), ("Preflight", self.inspect),
             ("Export press package", self.export),
         ):
@@ -186,11 +191,76 @@ class Workbench:
 
     def sign(self):
         self.require_current()
+        signature = self.job.layout[self.signature.get() - 1]
+        reading = self.job.latest_reading(signature)
+        if reading is None or not reading.complete:
+            messagebox.showwarning(
+                "Sign proof",
+                "Read the hand-folded proof leaf by leaf in the folded view before signing.",
+                parent=self.root,
+            )
+            return
         signer = simpledialog.askstring("Sign proof", "Proofreader name", parent=self.root)
-        if signer is not None:
+        if signer is not None and signer.strip():
             self.job.sign(self.signature.get(), signer.strip())
             self.dirty = True
             self.refresh()
+
+    def read_folded(self):
+        self.require_current()
+        number = self.signature.get()
+        signature = self.job.layout[number - 1]
+        prior = self.job.latest_reading(signature)
+        reader = simpledialog.askstring(
+            "Read folded proof",
+            "Proofreader name",
+            parent=self.root,
+            initialvalue=prior.reader if prior is not None else "",
+        )
+        if reader is None:
+            return
+        if not reader.strip():
+            raise ValueError("A proofreader name is required")
+        session = self.job.begin_reading(number, reader.strip())
+        ReadingDialog(self.root, self, signature, session)
+
+    def commit_reading(self, session):
+        self.job.commit_reading(session)
+        self.dirty = True
+        self.refresh()
+
+    def show_readings(self):
+        if not self.job.readings:
+            messagebox.showinfo("Reading log", "No folded-sheet readings have been recorded.", parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Reading log")
+        dialog.transient(self.root)
+        rows = tk.Listbox(dialog, width=96, height=min(len(self.job.readings), 12), exportselection=False)
+        rows.pack(fill="both", expand=True, padx=12, pady=12)
+        readings = tuple(reversed(self.job.readings))
+        for index, item in enumerate(readings):
+            if item.complete:
+                state = "complete"
+            elif item.break_ is not None:
+                state = f"break at leaf {item.break_.leaf} · {item.break_.reason}"
+            else:
+                state = f"{len(item.observations)}/{item.capacity} leaves"
+            current_digest = self.job.layout[item.signature_number - 1]
+            live = "current proof" if item.digest == fingerprint(current_digest) else "superseded proof"
+            rows.insert("end", f"Signature {item.signature_number}  |  {item.reader}  |  {state}  |  {live}")
+            if not item.complete:
+                rows.itemconfig(index, foreground=FAULT)
+        rows.selection_set(0)
+
+        def choose(_=None):
+            selected = rows.curselection()
+            if selected:
+                ReadingDetail(dialog, readings[selected[0]])
+
+        rows.bind("<Double-Button-1>", choose)
+        rows.bind("<Return>", choose)
+        ttk.Button(dialog, text="Open selected reading", command=choose).pack(anchor="e", padx=12, pady=(0, 12))
 
     def show_history(self):
         if not self.job.history:
@@ -204,7 +274,12 @@ class Workbench:
         history = tuple(reversed(self.job.history))
         for approval in history:
             layout = approval.signature
-            rows.insert("end", f"Signature {layout.number}  |  {approval.signer}  |  {layout.stock.name}  |  {approval.digest[:12]}")
+            reading = "folded reading on file" if approval.reading is not None else "no folded reading"
+            rows.insert(
+                "end",
+                f"Signature {layout.number}  |  {approval.signer}  |  {layout.stock.name}  |  "
+                f"{approval.digest[:12]}  |  {reading}",
+            )
         rows.selection_set(0)
 
         def choose(_=None):
@@ -216,9 +291,21 @@ class Workbench:
                 dialog.destroy()
                 self.refresh()
 
+        def view_reading():
+            selected = rows.curselection()
+            if selected:
+                approval = history[selected[0]]
+                if approval.reading is None:
+                    messagebox.showinfo("Folded reading", "This older proof has no folded reading evidence.", parent=dialog)
+                else:
+                    ReadingDetail(dialog, approval.reading)
+
         rows.bind("<Double-Button-1>", choose)
         rows.bind("<Return>", choose)
-        ttk.Button(dialog, text="Review selected proof", command=choose).pack(anchor="e", padx=12, pady=(0, 12))
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x", padx=12, pady=(0, 12))
+        ttk.Button(buttons, text="Open folded reading", command=view_reading).pack(side="left")
+        ttk.Button(buttons, text="Review selected proof", command=choose).pack(side="right")
 
     def show_current(self):
         self.archived = None
@@ -321,11 +408,27 @@ class Workbench:
         view = "Archived proof" if self.archived else "Signature"
         self.caption.set(f"{view} {signature.number}   ·   {signature.stock.name}")
         state = f"Signed by {approval.signer}   ·   {approval.digest[:12]}" if approval else "Proof required"
-        self.status.set(f"{state}   ·   {signature.capacity} binding slots")
+        reading_state = self.reading_summary(signature, approval)
+        self.status.set(f"{state}   ·   {reading_state}   ·   {signature.capacity} binding slots")
         if self.mode.get() == "Folded":
             self.draw_folded(signature)
         else:
             self.draw_sheet(signature)
+
+    def reading_summary(self, signature, approval):
+        if self.archived is not None:
+            if approval.reading is None:
+                return "no folded reading evidence"
+            item = approval.reading
+            return f"folded reading by {item.reader} · complete"
+        item = self.job.latest_reading(signature)
+        if item is None:
+            return "no folded reading yet"
+        if item.complete:
+            return f"folded reading by {item.reader} · complete"
+        if item.break_ is not None:
+            return f"folded reading break at leaf {item.break_.leaf} · {item.break_.reason}"
+        return f"folded reading {len(item.observations)}/{item.capacity} leaves"
 
     def draw_sheet(self, signature):
         canvas, stock = self.canvas, signature.stock
@@ -373,7 +476,17 @@ class Workbench:
         columns = 4
         rows = (signature.capacity + columns - 1) // columns
         cell_width, cell_height = max(1, (width - 32) / columns), max(1, (height - 52) / rows)
-        canvas.create_text(16, 18, anchor="w", fill=INK, text="Folded reading order")
+        approval = self.archived or self.job.approval_for(signature)
+        reading = approval.reading if self.archived is not None else self.job.latest_reading(signature)
+        header = "Folded reading order  ·  verify actual sheet/side/panel leaf by leaf"
+        if reading is not None:
+            if reading.complete:
+                header += f"  ·  reading complete by {reading.reader}"
+            elif reading.break_ is not None:
+                header += f"  ·  break at leaf {reading.break_.leaf}: {reading.break_.reason}"
+        else:
+            header += "  ·  no reading yet"
+        canvas.create_text(16, 18, anchor="w", fill=INK, text=header)
         sources = {
             placement.slot.binding: (sheet.number, side, placement.panel)
             for sheet in signature.sheets
@@ -387,19 +500,211 @@ class Workbench:
             right, bottom = x + cell_width - 5, y + cell_height - 5
             tag = f"binding-{slot.binding}"
             active = bool(slot.page and selected and slot.page.id == selected[0])
+            outline = BAND
+            if reading is not None and reading.break_ is not None and reading.break_.leaf == i + 1:
+                outline = FAULT
+            elif reading is not None and i < len(reading.observations):
+                outline = OK
             canvas.create_rectangle(x, y, right, bottom, fill=PAPER if slot.page else WASH,
-                                    outline=BAND, width=3 if active else 1, tags=(tag,))
-            label = f"{slot.number}\n{slot.page.title}" if slot.page else "Padding"
+                                    outline=outline, width=3 if active else 1, tags=(tag,))
+            label = f"{slot.number}\n{slot.page.title}" if slot.page else "Tail blank"
             sheet, side, panel = sources[slot.binding]
+            note = ""
+            if reading is not None and i < len(reading.observations):
+                observed = reading.observations[i]
+                note = f"\nRead as: {'blank' if observed == BLANK else observed}  ✓"
             canvas.create_text((x + right) / 2, (y + bottom) / 2, justify="center", fill=INK,
                                width=max(1, cell_width - 12),
-                               text=f"{label}\nSheet {sheet} · {side} {panel}", tags=(tag,))
+                               text=f"{label}\nSheet {sheet} · {side} {panel}{note}", tags=(tag,))
             if slot.page is not None:
                 canvas.tag_bind(tag, "<Button-1>", lambda _, page_id=slot.page.id: self.focus_page(page_id))
 
     def focus_page(self, page_id):
         self.pages.selection_set(page_id)
         self.pages.see(page_id)
+
+
+class ReadingDialog(tk.Toplevel):
+    """Leaf-by-leaf reading against the real folded position of every leaf."""
+
+    def __init__(self, parent, workbench, signature, session):
+        super().__init__(parent)
+        self.title(f"Read folded proof — signature {signature.number}")
+        self.transient(parent)
+        self.grab_set()
+        self.workbench, self.signature, self.session = workbench, signature, session
+        self.leaves = folded_leaves(signature)
+        self.message = tk.StringVar()
+        self.entry = tk.StringVar()
+
+        ttk.Label(
+            self,
+            text=(
+                f"Proofreader: {session.reader}   ·   {signature.stock.name}   ·   "
+                f"{signature.capacity} leaves\n"
+                "Turn the hand-folded proof in order. Enter the logical page number printed on "
+                "each leaf, or 0 for a tail blank."
+            ),
+            padding=(12, 10),
+            justify="left",
+        ).pack(anchor="w")
+
+        table = ttk.Frame(self, padding=(12, 0))
+        table.pack(fill="both", expand=True)
+        columns = ("leaf", "position", "observed", "state")
+        self.tree = ttk.Treeview(table, columns=columns, show="headings", height=signature.capacity, selectmode="browse")
+        for column, label, width in (
+            ("leaf", "Leaf", 60), ("position", "Actual folded position", 240),
+            ("observed", "Observed", 120), ("state", "State", 220),
+        ):
+            self.tree.heading(column, text=label)
+            self.tree.column(column, width=width, minwidth=50, stretch=column == "position")
+        self.tree.tag_configure("ok", foreground=OK)
+        self.tree.tag_configure("fault", foreground=FAULT)
+        self.tree.tag_configure("next", background=WASH)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+
+        controls = ttk.Frame(self, padding=(12, 8))
+        controls.pack(fill="x")
+        ttk.Label(controls, textvariable=self.message, foreground=FAULT).pack(anchor="w", pady=(0, 6))
+        row = ttk.Frame(controls)
+        row.pack(fill="x")
+        ttk.Label(row, text="Page number on this leaf (0 = tail blank)").pack(side="left")
+        widget = ttk.Entry(row, textvariable=self.entry, width=8)
+        widget.pack(side="left", padx=6)
+        widget.bind("<Return>", lambda _: self.submit())
+        ttk.Button(row, text="Record leaf", command=self.submit).pack(side="left", padx=(0, 6))
+        ttk.Button(row, text="Tail blank (0)", command=lambda: self.submit(BLANK)).pack(side="left")
+        ttk.Button(row, text="Resume from break leaf", command=self.resume).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Finish and keep reading", command=self.finish).pack(anchor="e", pady=(8, 0))
+        self.bind("<Escape>", lambda _: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+        widget.focus_set()
+
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        for index, leaf in enumerate(self.leaves):
+            position = f"Sheet {leaf.sheet} · {leaf.side} {leaf.panel}"
+            if index < len(self.session.observations):
+                observed = self.session.observations[index]
+                state, tag = "read", "ok"
+            elif self.session.break_ is not None and leaf.leaf == self.session.break_.leaf:
+                observed, state, tag = "", f"BREAK · {self.session.break_.reason}", "fault"
+            elif index == len(self.session.observations) and self.session.break_ is None:
+                observed, state, tag = "", "next leaf to read", "next"
+            else:
+                observed, state, tag = "", "waiting", ""
+            self.tree.insert(
+                "", "end",
+                values=(leaf.leaf, position, "blank" if observed == BLANK else observed, state),
+                tags=(tag,),
+            )
+        if self.session.complete:
+            self.message.set("Every leaf matches the folded proof. Finish to keep this reading as signing evidence.")
+        elif self.session.break_ is not None:
+            self.message.set(
+                f"First break at leaf {self.session.break_.leaf}: {self.session.break_.detail}. "
+                "Correct the reading from this leaf before continuing."
+            )
+        else:
+            self.message.set("")
+
+    def submit(self, explicit=None):
+        if explicit is None:
+            raw = self.entry.get().strip()
+            try:
+                value = int(raw)
+            except ValueError:
+                self.message.set("Enter the printed logical page number, or 0 for a tail blank.")
+                return
+        else:
+            value = explicit
+        try:
+            failure = self.session.record_observation(value)
+        except ValueError as exc:
+            self.message.set(str(exc))
+            return
+        self.entry.set("")
+        if failure is not None:
+            self.message.set(f"First break at leaf {failure.leaf}: {failure.detail}")
+        self.refresh()
+
+    def resume(self):
+        if self.session.break_ is None:
+            self.message.set("There is no break to resume from.")
+            return
+        self.session.resume()
+        self.refresh()
+
+    def finish(self):
+        self.workbench.commit_reading(self.session)
+        if self.session.complete:
+            messagebox.showinfo(
+                "Read folded proof",
+                f"All {self.session.capacity} leaves verified. The reading can now support signing.",
+                parent=self,
+            )
+        self.destroy()
+
+    def close(self):
+        if self.session.observations or self.session.break_ is not None:
+            self.workbench.commit_reading(self.session)
+        self.destroy()
+
+
+class ReadingDetail(tk.Toplevel):
+    """Open a saved reading, including superseded proofs and their break point."""
+
+    def __init__(self, parent, item):
+        super().__init__(parent)
+        self.title(f"Folded reading — signature {item.signature_number}")
+        self.transient(parent)
+        headline = (
+            f"Reader: {item.reader}   ·   Stock: {item.stock}   ·   "
+            f"{'complete' if item.complete else 'incomplete'}   ·   digest {item.digest[:12]}"
+        )
+        ttk.Label(self, text=headline, padding=(12, 10)).pack(anchor="w")
+        if item.break_ is not None:
+            ttk.Label(
+                self,
+                text=f"First break at leaf {item.break_.leaf} ({item.break_.reason}): {item.break_.detail}",
+                padding=(12, 0), foreground=FAULT,
+            ).pack(anchor="w")
+        columns = ("leaf", "expected", "observed", "state")
+        tree = ttk.Treeview(self, columns=columns, show="headings", height=item.capacity + 1)
+        for column, label, width in (
+            ("leaf", "Leaf", 60), ("expected", "Expected on folded proof", 200),
+            ("observed", "Observed", 120), ("state", "State", 180),
+        ):
+            tree.heading(column, text=label)
+            tree.column(column, width=width, minwidth=50)
+        tree.tag_configure("ok", foreground=OK)
+        tree.tag_configure("fault", foreground=FAULT)
+        tree.pack(fill="both", expand=True, padx=12, pady=10)
+        for index in range(item.capacity):
+            expected = item.expected[index]
+            if index < len(item.observations):
+                observed = item.observations[index]
+                state, tag = "read", "ok"
+            elif item.break_ is not None and item.break_.leaf == index + 1:
+                observed, state, tag = "", f"BREAK · {item.break_.reason}", "fault"
+            else:
+                observed, state, tag = "", "not reached", ""
+            tree.insert(
+                "", "end",
+                values=(
+                    index + 1,
+                    "tail blank" if expected == BLANK else f"page {expected}",
+                    "blank" if observed == BLANK else observed,
+                    state,
+                ),
+                tags=(tag,),
+            )
+        ttk.Button(self, text="Close", command=self.destroy).pack(anchor="e", padx=12, pady=(0, 12))
 
 
 def main():
